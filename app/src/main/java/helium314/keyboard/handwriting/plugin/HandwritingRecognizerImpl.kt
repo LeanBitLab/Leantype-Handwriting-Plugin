@@ -151,9 +151,33 @@ class HandwritingRecognizerImpl : HandwritingRecognizer {
                     return supported
                 }
             }
+            val alias = TAG_ALIASES[candidate.lowercase()] ?: continue
+            // "uz-Cyrl" must not end up with the Latin model of "uz"
+            if (candidate == lang && script != null && !alias.contains("-$script", ignoreCase = true)) return null
+            return allSupported.firstOrNull { it.equals(alias, ignoreCase = true) }
         }
 
         return null
+    }
+
+    /** Keyboard languages that ML Kit only knows with a script. */
+    private val TAG_ALIASES = mapOf(
+        "zh" to "zh-Hani-CN", "zh-cn" to "zh-Hani-CN", "zh-hans" to "zh-Hani-CN",
+        "zh-tw" to "zh-Hani-TW", "zh-hant" to "zh-Hani-TW",
+        "zh-hk" to "zh-Hani-HK", "zh-hant-hk" to "zh-Hani-HK", "zh-mo" to "zh-Hani-HK", "zh-hant-mo" to "zh-Hani-HK",
+        "sr" to "sr-Cyrl", "sr-latn" to "sr-Latn-RS",
+        "mn" to "mn-Cyrl", "ky" to "ky-Cyrl", "tg" to "tg-Cyrl",
+        "az" to "az-Latn-AZ", "uz" to "uz-Latn", "tk" to "tk-Latn",
+        "fil" to "fil-Latn", "tl" to "fil-Latn", "ceb" to "ceb-Latn", "haw" to "haw-Latn",
+        "jv" to "jv-Latn", "su" to "su-Latn", "mi" to "mi-Latn", "gd" to "gd-Latn", "bo" to "bo-Tibt"
+    )
+
+    /** Without this the writing would go on being read in the previous language. */
+    private fun dropRecognizer() {
+        currentRecognizer?.close()
+        currentModel = null
+        currentRecognizer = null
+        currentLanguageTag = null
     }
 
     private val LANG_TO_SCRIPT = mapOf(
@@ -193,8 +217,11 @@ class HandwritingRecognizerImpl : HandwritingRecognizer {
 
         try {
             val modelIdentifier = DigitalInkRecognitionModelIdentifier.fromLanguageTag(supportedLanguage)
-                ?: return false
-            
+            if (modelIdentifier == null) {
+                dropRecognizer()
+                return false
+            }
+
             val model = DigitalInkRecognitionModel.builder(modelIdentifier).build()
             val recognizer = DigitalInkRecognition.getClient(
                 DigitalInkRecognizerOptions.builder(model).build()
@@ -207,10 +234,12 @@ class HandwritingRecognizerImpl : HandwritingRecognizer {
             val ctx = if (::appContext.isInitialized) appContext else null
             if (ctx != null) {
                 val baseLang = supportedLanguage.substringBefore('-').lowercase()
-                val script = LANG_TO_SCRIPT[baseLang] ?: "latin"
+                val isLatinVariant = supportedLanguage.contains("-Latn", ignoreCase = true) // such as sr-Latn-RS
+                val script = if (isLatinVariant) "latin" else LANG_TO_SCRIPT[baseLang] ?: "latin"
                 val baseDir = ctx.noBackupFilesDir ?: ctx.filesDir
                 val normalizedTag = language.replace('_', '-')
-                val tagsToCheck = listOf(supportedLanguage, normalizedTag, baseLang)
+                val tagsToCheck = listOfNotNull(supportedLanguage, normalizedTag,
+                    baseLang.takeUnless { isLatinVariant && it in LANG_TO_SCRIPT }) // that model reads the other script
                 var modelDir: java.io.File? = null
                 for (tag in tagsToCheck) {
                     val f = java.io.File(baseDir, "com.google.mlkit.models/$tag/DIGITAL_INK/0")
@@ -227,12 +256,17 @@ class HandwritingRecognizerImpl : HandwritingRecognizer {
                             localRecospec
                         } else {
                             val assetRecospec = java.io.File(ctx.cacheDir, "hw_$script.recospec")
-                            if (!assetRecospec.exists() || assetRecospec.length() == 0L) {
+                            // copied each time, as a plugin update can bring a new one
+                            val copy = java.io.File(ctx.cacheDir, "hw_$script.recospec.tmp")
+                            try {
                                 ctx.assets.open("recospecs/$script.recospec").use { input ->
-                                    java.io.FileOutputStream(assetRecospec).use { output ->
-                                        input.copyTo(output)
-                                    }
+                                    java.io.FileOutputStream(copy).use { output -> input.copyTo(output) }
                                 }
+                                if (!copy.renameTo(assetRecospec)) throw java.io.IOException("could not rename $copy")
+                            } catch (e: java.io.IOException) {
+                                copy.delete()
+                                if (assetRecospec.length() == 0L) throw e
+                                android.util.Log.w("HandwritingRecognizer", "Keeping the earlier $script recospec", e)
                             }
                             assetRecospec
                         }
@@ -271,6 +305,7 @@ class HandwritingRecognizerImpl : HandwritingRecognizer {
             return true
         } catch (e: Exception) {
             android.util.Log.e("HandwritingRecognizer", "Failed to set language: $supportedLanguage (requested: $language)", e)
+            dropRecognizer()
         }
         return false
     }
@@ -389,10 +424,7 @@ class HandwritingRecognizerImpl : HandwritingRecognizer {
             val deleteTask = modelManager.deleteDownloadedModel(model)
             Tasks.await(deleteTask, 5, TimeUnit.SECONDS)
             if (currentLanguageTag == supportedLanguage) {
-                currentRecognizer?.close()
-                currentModel = null
-                currentRecognizer = null
-                currentLanguageTag = null
+                dropRecognizer()
             }
             return true
         } catch (e: Exception) {
