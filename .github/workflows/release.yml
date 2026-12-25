@@ -47,6 +47,7 @@ jobs:
         with:
           files: app/build/outputs/apk/release/handwriting_plugin-*.apk
           name: Handwriting Plugin ${{ github.ref_name }}
+          body_path: docs/releasenote/release_notes_${{ github.ref_name }}.md
           draft: false
           prerelease: false
         env:
